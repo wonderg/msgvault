@@ -816,6 +816,142 @@ func TestBackupFreezeDoesNotBlockBackupCreateCLIRunAndQuiescesReadOnlyCLIRun(t *
 	})
 }
 
+func TestBackupFreezeDoesNotBlockOrCancelLogsCLIRun(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		assert := assert.New(t)
+		require := require.New(t)
+
+		logsStarted := make(chan struct{})
+		releaseLogs := make(chan struct{})
+		var logsCtxErr atomic.Pointer[error]
+		store := &mockStore{
+			runFunc: func(ctx context.Context, _ CLIRunRequest, emit func(CLIRunEvent) error) error {
+				close(logsStarted)
+				select {
+				case <-releaseLogs:
+					err := ctx.Err()
+					logsCtxErr.Store(&err)
+					return emit(CLIRunEvent{Type: "stdout", Data: "tail ended\n"})
+				case <-ctx.Done():
+					err := ctx.Err()
+					logsCtxErr.Store(&err)
+					return ctx.Err()
+				}
+			},
+		}
+		srv := NewServerWithOptions(ServerOptions{
+			Config:        &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+			Store:         store,
+			Logger:        testLogger(),
+			OperationGate: NewSerialOperationGate(),
+		})
+		defer func() { require.NoError(srv.Shutdown(t.Context())) }()
+
+		logsResp := httptest.NewRecorder()
+		logsDone := make(chan struct{})
+		go func() {
+			defer close(logsDone)
+			req := loopbackRequest(t.Context(), "/api/v1/cli/run", []byte(`{"args":["logs","--follow"]}`))
+			srv.Router().ServeHTTP(logsResp, req)
+		}()
+		<-logsStarted
+
+		// Begin must return immediately without waiting for the 5s grace window
+		// or canceling the active logs --follow stream.
+		beginStart := time.Now()
+		token := beginBackupFreeze(t, srv)
+		assert.Zero(time.Since(beginStart), "logs --follow must not delay freeze begin")
+		select {
+		case <-logsDone:
+			require.FailNow("logs --follow must stay alive during backup freeze")
+		default:
+		}
+
+		endResp := httptest.NewRecorder()
+		srv.Router().ServeHTTP(endResp, endBackupFreeze(t, token))
+		require.Equal(http.StatusOK, endResp.Code)
+
+		close(releaseLogs)
+		<-logsDone
+		assert.Equal(http.StatusOK, logsResp.Code, logsResp.Body.String())
+		require.NoError(*logsCtxErr.Load(), "logs --follow context was not canceled")
+	})
+}
+
+func TestBackupFreezeGatesReadsThroughLibraryHandler(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		assert := assert.New(t)
+		require := require.New(t)
+
+		queryStarted := make(chan struct{})
+		var queryErr atomic.Pointer[error]
+		store := &mockStore{messages: []APIMessage{{ID: 1, Subject: "library"}}}
+		srv := NewServerWithOptions(ServerOptions{
+			Config:        &config.Config{Server: config.ServerConfig{APIPort: 8080}},
+			Store:         store,
+			Logger:        testLogger(),
+			OperationGate: NewSerialOperationGate(),
+			SQLQueryRunner: func(ctx context.Context, _ string, _ bool) (*query.QueryResult, *CacheBuildAccepted, error) {
+				close(queryStarted)
+				<-ctx.Done()
+				err := ctx.Err()
+				queryErr.Store(&err)
+				return nil, nil, err
+			},
+		})
+		defer func() { require.NoError(srv.Shutdown(t.Context())) }()
+		handler := srv.Handler(nil)
+
+		// In-flight POST /api/v1/query through Server.Handler is canceled after grace.
+		queryResp := httptest.NewRecorder()
+		queryDone := make(chan struct{})
+		go func() {
+			defer close(queryDone)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, queryEndpointPath, bytes.NewReader([]byte(`{"sql":"SELECT 1"}`)))
+			req.Header.Set("Content-Type", "application/json")
+			handler.ServeHTTP(queryResp, req)
+		}()
+		<-queryStarted
+
+		beginResp := httptest.NewRecorder()
+		handler.ServeHTTP(beginResp, httptest.NewRequestWithContext(t.Context(), http.MethodPost, backupFreezeBeginPath, nil))
+		require.Equal(http.StatusOK, beginResp.Code, beginResp.Body.String())
+		<-queryDone
+		require.ErrorIs(*queryErr.Load(), context.Canceled)
+		assert.Equal(http.StatusServiceUnavailable, queryResp.Code)
+
+		var beginOut backupFreezeBeginResponse
+		require.NoError(json.Unmarshal(beginResp.Body.Bytes(), &beginOut))
+
+		// Mid-freeze GET /api/v1/messages through Server.Handler waits until End.
+		msgResp := httptest.NewRecorder()
+		msgDone := make(chan struct{})
+		go func() {
+			defer close(msgDone)
+			handler.ServeHTTP(msgResp, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/messages", nil))
+		}()
+		synctest.Sleep(2 * time.Second)
+		select {
+		case <-msgDone:
+			require.FailNow("mid-freeze read through Server.Handler must wait until End")
+		default:
+		}
+
+		endBody, err := json.Marshal(backupFreezeEndRequest(beginOut))
+		require.NoError(err)
+		endReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, backupFreezeEndPath, bytes.NewReader(endBody))
+		endReq.Header.Set("Content-Type", "application/json")
+		endResp := httptest.NewRecorder()
+		handler.ServeHTTP(endResp, endReq)
+		require.Equal(http.StatusOK, endResp.Code)
+
+		<-msgDone
+		assert.Equal(http.StatusOK, msgResp.Code, msgResp.Body.String())
+	})
+}
+
 func TestBackupFreezeCancelsDetachedStatsSnapshotRefresh(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

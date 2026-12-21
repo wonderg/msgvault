@@ -680,11 +680,6 @@ var backupReadPostPaths = map[string]bool{
 	"/api/v1/cli/deduplicate/plan":    true,
 }
 
-func operationGateRequest(r *http.Request, auth requestAuthentication) (bool, error) {
-	kind, _, err := classifyRequestGate(r, auth)
-	return kind == requestGateMutation, err
-}
-
 func classifyRequestGate(r *http.Request, auth requestAuthentication) (requestGateKind, string, error) {
 	if r.URL.Path == DaemonShutdownPath {
 		return requestGateNone, "", nil
@@ -757,8 +752,9 @@ func cliRepairMessageGateDecision(r *http.Request) (label string, skip bool, err
 	return "msgvault repair-message", false, nil
 }
 
-// cliRunReadOnlyCommands are proxied CLI commands that only read. Keys are
-// the leading command-path words of CLIRunRequest args (flags follow them).
+// cliRunReadOnlyCommands are proxied CLI commands that only read archive
+// state. Keys are the leading command-path words of CLIRunRequest args (flags
+// follow them).
 var cliRunReadOnlyCommands = map[string]bool{
 	"attachment verify":        true,
 	"diagnose-gmail-inventory": true,
@@ -769,7 +765,6 @@ var cliRunReadOnlyCommands = map[string]bool{
 	"policy list":              true,
 	"draft-get":                true,
 	"draft-send-as":            true,
-	"logs":                     true,
 	"list-deletions":           true,
 	"show-deletion":            true,
 	"embeddings list":          true,
@@ -778,6 +773,14 @@ var cliRunReadOnlyCommands = map[string]bool{
 	// Tier previews only read.
 	"person tiers preview": true,
 	"person tiers explain": true,
+}
+
+// cliRunNonArchiveCommands are proxied CLI commands that do not open the
+// archive database, so they bypass both the mutation gate and the backup read
+// gate (for example, `msgvault logs --follow` tails on-disk log files and must
+// stay alive while a backup runs).
+var cliRunNonArchiveCommands = map[string]bool{
+	"logs": true,
 }
 
 // cliRunSelfGatedCommands are proxied CLI commands that acquire the
@@ -842,11 +845,11 @@ func classifyCLIRunGate(r *http.Request, auth requestAuthentication) (requestGat
 			return requestGateNone, "", nil
 		}
 		command := cliRunCommandWords(req.Args)
+		if cliRunNonArchiveCommands[command] || cliRunSelfGatedCommands[command] || IsCLIRunEmbeddingsOptimize(req.Args) || IsCLIRunEmbeddingsBuild(req.Args) {
+			return requestGateNone, "", nil
+		}
 		if cliRunReadOnlyCommands[command] {
 			return requestGateAPIRead, "", nil
-		}
-		if cliRunSelfGatedCommands[command] || IsCLIRunEmbeddingsOptimize(req.Args) || IsCLIRunEmbeddingsBuild(req.Args) {
-			return requestGateNone, "", nil
 		}
 		if command != "" {
 			return requestGateMutation, "msgvault " + command, nil

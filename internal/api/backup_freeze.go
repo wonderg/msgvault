@@ -457,6 +457,9 @@ func (g *backupReadGate) pause(
 			return unfreeze, nil
 		case <-ctx.Done():
 			graceTimer.Stop()
+			if g.isDrained() {
+				return unfreeze, nil
+			}
 			err := g.blockingReadersError(now(), ctx.Err())
 			unfreeze()
 			return nil, err
@@ -478,10 +481,19 @@ func (g *backupReadGate) pause(
 	case <-drained:
 		return unfreeze, nil
 	case <-ctx.Done():
+		if g.isDrained() {
+			return unfreeze, nil
+		}
 		err := g.blockingReadersError(now(), ctx.Err())
 		unfreeze()
 		return nil, err
 	}
+}
+
+func (g *backupReadGate) isDrained() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.active) == 0
 }
 
 // cancelActive cancels every currently active API read and reports whether no
