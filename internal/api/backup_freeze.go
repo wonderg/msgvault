@@ -340,9 +340,6 @@ func (g *backupReadGate) enter(
 	}()
 
 	for {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, false, err
-		}
 		g.mu.Lock()
 		if !g.frozen {
 			g.nextID++
@@ -377,6 +374,9 @@ func (g *backupReadGate) enter(
 		unfrozen := g.unfrozen
 		g.mu.Unlock()
 
+		if err := ctx.Err(); err != nil {
+			return nil, nil, false, err
+		}
 		if waitTimer == nil {
 			if waitLimit <= 0 {
 				return nil, nil, true, nil
@@ -386,6 +386,9 @@ func (g *backupReadGate) enter(
 		}
 		select {
 		case <-unfrozen:
+			if err := ctx.Err(); err != nil {
+				return nil, nil, false, err
+			}
 		case <-waitCh:
 			return nil, nil, true, nil
 		case <-ctx.Done():
